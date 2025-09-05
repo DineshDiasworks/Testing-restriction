@@ -1,0 +1,153 @@
+name: PR Auto-Merge Workflow
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  REQUIRED_APPROVALS: 1
+  TARGET_BRANCH: main
+  MERGE_METHOD: squash
+
+jobs:
+  auto-setup:
+    name: Configure Repository Settings
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+      - name: Setup branch protection and repository settings
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const REQUIRED_APPROVALS = parseInt(process.env.REQUIRED_APPROVALS);
+            const TARGET_BRANCH = process.env.TARGET_BRANCH;
+            
+            try {
+              await github.rest.repos.updateBranchProtection({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                branch: TARGET_BRANCH,
+                required_status_checks: null,
+                enforce_admins: true,
+                required_pull_request_reviews: {
+                  required_approving_review_count: REQUIRED_APPROVALS,
+                  dismiss_stale_reviews: true,
+                  require_code_owner_reviews: false
+                },
+                restrictions: null,
+                allow_force_pushes: false,
+                allow_deletions: false,
+                required_conversation_resolution: true
+              });
+              
+              await github.rest.repos.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                delete_branch_on_merge: true,
+                allow_squash_merge: true,
+                allow_merge_commit: false,
+                allow_rebase_merge: false
+              });
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: '✅ Auto-Merge Setup Complete',
+                body: `Auto-merge workflow configured successfully. Requires ${REQUIRED_APPROVALS} approval${REQUIRED_APPROVALS > 1 ? 's' : ''} to merge PRs.`,
+                labels: ['auto-setup-complete']
+              });
+              
+            } catch (error) {
+              console.error('Setup failed:', error.message);
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: '📋 Manual Setup Required',
+                body: `Auto-setup failed: ${error.message}. Please configure branch protection and repository settings manually.`,
+                labels: ['manual-setup-required']
+              });
+            }
+
+  auto-merge:
+    name: Process PR Auto-Merge
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    
+    steps:
+      - name: Evaluate approvals and merge PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const REQUIRED_APPROVALS = parseInt(process.env.REQUIRED_APPROVALS);
+            const MERGE_METHOD = process.env.MERGE_METHOD;
+            const pr = context.payload.pull_request;
+            
+            const { data: reviews } = await github.rest.pulls.listReviews({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number
+            });
+            
+            const latestReviews = {};
+            reviews.forEach(review => {
+              latestReviews[review.user.login] = review.state;
+            });
+            const approvedReviews = Object.entries(latestReviews)
+              .filter(([user, state]) => state === 'APPROVED');
+            
+            const approvedCount = approvedReviews.length;
+            const approversList = approvedReviews
+              .map(([user]) => `@${user}`)
+              .join(', ');
+            
+            console.log(`PR #${pr.number}: ${approvedCount}/${REQUIRED_APPROVALS} approvals by ${approversList || 'none'}`);
+            
+            if (approvedCount >= REQUIRED_APPROVALS) {
+              try {
+                await github.rest.pulls.merge({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr.number,
+                  merge_method: MERGE_METHOD
+                });
+                
+                await github.rest.git.deleteRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `heads/${pr.head.ref}`
+                });
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body: `Auto-merged with ${approvedCount} approval${approvedCount > 1 ? 's' : ''} by ${approversList}. Branch deleted.`
+                });
+                
+                console.log(`✅ PR #${pr.number} merged and branch ${pr.head.ref} deleted`);
+                
+              } catch (error) {
+                console.error(`❌ Failed to merge PR #${pr.number}:`, error.message);
+                
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body: `Auto-merge failed: ${error.message}. Please merge manually.`
+                });
+              }
+            } else {
+              const remaining = REQUIRED_APPROVALS - approvedCount;
+              
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body: `${approvedCount}/${REQUIRED_APPROVALS} approvals received${approversList ? ` by ${approversList}` : ''}. Need ${remaining} more to auto-merge.`
+              });
+            }
