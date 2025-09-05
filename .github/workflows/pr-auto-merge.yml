@@ -30,6 +30,7 @@ jobs:
             const TARGET_BRANCH = process.env.TARGET_BRANCH;
             
             try {
+              // Set up branch protection rules
               await github.rest.repos.updateBranchProtection({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -47,6 +48,7 @@ jobs:
                 required_conversation_resolution: true
               });
               
+              // Configure repository settings
               await github.rest.repos.update({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -55,23 +57,45 @@ jobs:
                 allow_merge_commit: false,
                 allow_rebase_merge: false
               });
+              
               await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 title: '✅ Auto-Merge Setup Complete',
-                body: `Auto-merge workflow configured successfully. Requires ${REQUIRED_APPROVALS} approval${REQUIRED_APPROVALS > 1 ? 's' : ''} to merge PRs.`,
+                body: `Branch protection and auto-merge workflow configured. Direct commits to ${TARGET_BRANCH} blocked. Requires ${REQUIRED_APPROVALS} approval${REQUIRED_APPROVALS > 1 ? 's' : ''} to merge PRs.`,
                 labels: ['auto-setup-complete']
               });
               
             } catch (error) {
               console.error('Setup failed:', error.message);
-              await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title: '📋 Manual Setup Required',
-                body: `Auto-setup failed: ${error.message}. Please configure branch protection and repository settings manually.`,
-                labels: ['manual-setup-required']
-              });
+              
+              // Try just repository settings if branch protection fails
+              try {
+                await github.rest.repos.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  delete_branch_on_merge: true,
+                  allow_squash_merge: true,
+                  allow_merge_commit: false,
+                  allow_rebase_merge: false
+                });
+                
+                await github.rest.issues.create({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title: '⚠️ Partial Setup Complete',
+                  body: `Auto-merge workflow active but branch protection failed: ${error.message}. Please set up branch protection manually.`,
+                  labels: ['partial-setup']
+                });
+              } catch (repoError) {
+                await github.rest.issues.create({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title: '❌ Setup Failed',
+                  body: `Could not configure repository: ${error.message}. Manual setup required.`,
+                  labels: ['setup-failed']
+                });
+              }
             }
 
   auto-merge:
